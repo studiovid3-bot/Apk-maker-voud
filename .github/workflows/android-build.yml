@@ -1,0 +1,205 @@
+# VOID APK MAKER — real Android compile engine (GitHub Actions runner).
+#
+# Dispatched by the Bolt Database `compile` edge function. Runs a real Gradle build
+# with the Android SDK + Java, signs the APK, uploads it to the private
+# `apk-files` bucket and patches the `builds` row with progress, logs and the
+# final artifact path.
+#
+# Required repository secrets:
+#   SUPABASE_URL            — project URL
+#   SUPABASE_SERVICE_ROLE_KEY — service key (server-side only)
+#   APK_KEYSTORE_B64        — base64 of the release keystore (.jks)
+#   APK_KEYSTORE_PASSWORD   — keystore password
+#   APK_KEY_ALIAS           — key alias
+#   APK_KEY_PASSWORD        — key password
+#
+# Required workflow inputs:
+#   build_id — the builds row id
+#   payload  — JSON string with project config + a 1h signed source URL
+
+name: Android APK Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'Build row id'
+        required: true
+      payload:
+        description: 'JSON payload with project config and source URL'
+        required: true
+
+concurrency:
+  group: apk-build-${{ github.event.inputs.build_id }}
+  cancel-in-progress: true
+
+env:
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Prepare build context
+        id: ctx
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+          BUILD_ID: ${{ github.event.inputs.build_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/void
+          echo "$PAYLOAD" > /tmp/void/payload.json
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+
+          log() { echo "[$(date -u +%H:%M:%S)] $1" >> /tmp/void/logs.txt; }
+          log "ساخت شروع شد — build $BUILD_ID"
+
+      - name: Checkout engine repo
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Download project source
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          set -euo pipefail
+          SOURCE_URL=$(jq -r '.source_url' /tmp/void/payload.json)
+          SOURCE_TYPE=$(jq -r '.source_type' /tmp/void/payload.json)
+          mkdir -p /tmp/void/app/src/main/assets
+          if [ "$SOURCE_TYPE" = "zip" ]; then
+            curl -sSL -o /tmp/void/source.zip "$SOURCE_URL"
+            unzip -o /tmp/void/source.zip -d /tmp/void/app/src/main/assets >/dev/null
+          else
+            curl -sSL -o /tmp/void/app/src/main/assets/index.html "$SOURCE_URL"
+          fi
+
+      - name: Scaffold Android project
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          set -euo pipefail
+          python3 "${GITHUB_WORKSPACE}/supabase/functions/compile/scaffold.py" \
+            /tmp/void/payload.json /tmp/void
+          cd /tmp/void
+          # Generate a real Gradle wrapper (jar + gradlew) — assembleRelease
+          # cannot run without it.
+          gradle wrapper --gradle-version 8.7 --no-daemon >/dev/null 2>&1 || \
+            gradle wrapper --gradle-version 8.7 >/dev/null
+          test -f gradlew && test -f gradle/wrapper/gradle-wrapper.jar
+
+      - name: Gradle build (assembleRelease)
+        working-directory: /tmp/void
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon 2>&1 | tee gradle.log
+
+      - name: Sign APK
+        working-directory: /tmp/void
+        env:
+          APK_KEYSTORE_B64: ${{ secrets.APK_KEYSTORE_B64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+          APK_KEY_ALIAS: ${{ secrets.APK_KEY_ALIAS }}
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          echo "$APK_KEYSTORE_B64" | base64 -d > release.keystore
+          UNSIGNED=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          if [ -z "$UNSIGNED" ]; then
+            echo "no APK produced by Gradle" >&2
+            exit 1
+          fi
+          cp "$UNSIGNED" unsigned.apk
+          zipalign -f -p 4 unsigned.apk aligned.apk
+          apksigner sign \
+            --ks release.keystore \
+            --ks-key-alias "$APK_KEY_ALIAS" \
+            --ks-pass "pass:$APK_KEYSTORE_PASSWORD" \
+            --key-pass "pass:$APK_KEY_PASSWORD" \
+            --out signed.apk aligned.apk
+          apksigner verify signed.apk
+
+      - name: Upload APK to Bolt Database storage
+        id: upload
+        working-directory: /tmp/void
+        env:
+          BUILD_ID: ${{ github.event.inputs.build_id }}
+        run: |
+          set -euo pipefail
+          # Resolve the real owner from the builds row itself (server-side
+          # truth) instead of trusting user_id from the workflow payload.
+          ROW=$(curl -sf "$SUPABASE_URL/rest/v1/builds?id=eq.$BUILD_ID&select=user_id,apk_filename" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY")
+          USER_ID=$(echo "$ROW" | jq -r '.[0].user_id')
+          DB_FILENAME=$(echo "$ROW" | jq -r '.[0].apk_filename')
+          FILENAME=$(jq -r '.apk_filename' payload.json)
+          if [ "$FILENAME" != "$DB_FILENAME" ]; then
+            echo "filename mismatch" >&2; exit 1
+          fi
+          STORAGE_PATH="$USER_ID/$BUILD_ID-$FILENAME"
+          SIZE=$(stat -c%s signed.apk)
+          curl -sf -X POST "$SUPABASE_URL/storage/v1/object/apk-files/$STORAGE_PATH" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            -H "x-upsert: true" \
+            --data-binary @signed.apk
+          echo "storage_path=$STORAGE_PATH" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Patch build row (success)
+        env:
+          BUILD_ID: ${{ github.event.inputs.build_id }}
+          STORAGE_PATH: ${{ steps.upload.outputs.storage_path }}
+          SIZE: ${{ steps.upload.outputs.size }}
+        run: |
+          set -euo pipefail
+          # Only patch if the row is still in an active state (never overwrite
+          # a user's cancel/failed state after the race window).
+          CURRENT=$(curl -sf "$SUPABASE_URL/rest/v1/builds?id=eq.$BUILD_ID&select=status" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY")
+          STATUS=$(echo "$CURRENT" | jq -r '.[0].status')
+          if [ "$STATUS" != "queued" ] && [ "$STATUS" != "running" ]; then
+            echo "build no longer active ($STATUS) — skipping success patch"
+            exit 0
+          fi
+          jq -n --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                --arg path "$STORAGE_PATH" \
+                --argjson size "$SIZE" \
+                --slurpfile logs <(jq -R -s 'split("\n") | map({time: "", level: "info", message: .})' gradle.log) \
+                '{status: "success", progress: 100, apk_storage_path: $path, apk_size_bytes: $size, completed_at: $now, logs: $logs[0]}' \
+            > patch.json
+          curl -sf -X PATCH "$SUPABASE_URL/rest/v1/builds?id=eq.$BUILD_ID&status=in.(queued,running)" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: return=minimal" \
+            -d @patch.json
+
+      - name: Patch build row (failure)
+        if: failure()
+        env:
+          BUILD_ID: ${{ github.event.inputs.build_id }}
+        run: |
+          set -euo pipefail
+          jq -n --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                --arg err "کامپایل با خطا مواجه شد. گزارش‌ها را بررسی کنید." \
+                '{status: "failed", error_message: $err, completed_at: $now}' \
+            > patch.json
+          curl -sf -X PATCH "$SUPABASE_URL/rest/v1/builds?id=eq.$BUILD_ID" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY" \
+            -H "Content-Type: application/json" \
+            -d @patch.json || true
